@@ -1,0 +1,23 @@
+[package]
+name = "light-controller"
+version = "0.2.0"
+edition = "2024"
+description = "Direct USB HID RGB controller CLI for MSI Mystic Light 761-byte motherboards (0DB0:0076)"
+
+[dependencies]
+clap = { version = "4", features = ["derive", "env"] }
+directories = "6"
+serde = { version = "1", features = ["derive"] }
+thiserror = "2"
+toml = "0.8"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Devices_DeviceAndDriverInstallation",
+    "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Storage_FileSystem",
+    "Win32_System_Console",
+    "Win32_System_IO",
+] }
