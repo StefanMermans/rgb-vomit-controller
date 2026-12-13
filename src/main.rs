@@ -1,11 +1,14 @@
 mod color;
 mod config;
+mod effects;
 mod hid;
 mod msi;
+mod mqtt;
 
 use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -16,7 +19,9 @@ use windows_sys::Win32::System::Console::SetConsoleCtrlHandler;
 
 use crate::color::Rgb;
 use crate::config::{Animation, Config, ConfigError, Preset};
+use crate::effects::{build_gradient, render_animation_frame, resolve_palette};
 use crate::msi::{MAX_LEDS_PER_HEADER, Mode, MysticLightController, Zone, ZoneTarget};
+use crate::mqtt::MqttError;
 
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 
@@ -29,6 +34,9 @@ unsafe extern "system" fn ctrl_handler(_ctrl_type: u32) -> i32 {
 enum AppError {
     #[error(transparent)]
     Config(#[from] ConfigError),
+
+    #[error(transparent)]
+    Mqtt(#[from] MqttError),
 
     #[error(transparent)]
     Io(#[from] io::Error),
@@ -44,7 +52,7 @@ enum AppError {
 #[command(
     name = "light-controller",
     version,
-    about = "Direct USB HID RGB controller for MSI Mystic Light 761-byte motherboards (0DB0:0076)"
+    about = "Direct USB HID RGB controller & Home Assistant MQTT bridge for MSI Mystic Light 761-byte motherboards (0DB0:0076)"
 )]
 struct Cli {
     /// Path to config.toml (defaults to platform config dir)
@@ -165,6 +173,17 @@ enum Command {
         name: Option<String>,
     },
 
+    /// Run the Home Assistant MQTT bridge (Device Discovery + RGB/brightness/preset control + boot resume)
+    Mqtt {
+        /// Print the Home Assistant MQTT discovery topic & JSON payload without connecting
+        #[arg(long)]
+        print_discovery: bool,
+
+        /// Optional override for the local state.json resume file
+        #[arg(long, value_name = "PATH")]
+        state_file: Option<PathBuf>,
+    },
+
     /// Manage the TOML configuration file
     Config {
         #[command(subcommand)]
@@ -230,10 +249,38 @@ fn run() -> Result<(), AppError> {
 
     let (cfg, _loaded_from) = Config::load(cli.config.as_deref())?;
 
-    // Listing presets also does not need hardware access.
-    if let Command::Preset { name: None } = &cli.command {
-        cmd_list_presets(&cfg);
-        return Ok(());
+    // Commands that do not need hardware access.
+    match &cli.command {
+        Command::Preset { name: None } => {
+            cmd_list_presets(&cfg);
+            return Ok(());
+        }
+        Command::Mqtt {
+            print_discovery: true,
+            ..
+        } => {
+            let mqtt_cfg = cfg.mqtt.as_ref().ok_or(MqttError::NotConfigured)?;
+            let payload = mqtt::build_discovery_payload(mqtt_cfg, &cfg);
+            println!("Topic: {}", mqtt_cfg.discovery_topic());
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).map_err(MqttError::Json)?
+            );
+            return Ok(());
+        }
+        Command::Mqtt {
+            print_discovery: false,
+            state_file,
+        } => {
+            let state_path = match state_file {
+                Some(p) => p.clone(),
+                None => Config::default_state_path()?,
+            };
+            let stop = install_stop_flag();
+            mqtt::run_daemon(&cfg, &state_path, stop)?;
+            return Ok(());
+        }
+        _ => {}
     }
 
     let ctrl = MysticLightController::open_vid_pid(cfg.device.vid, cfg.device.pid)?;
@@ -316,11 +363,30 @@ fn run() -> Result<(), AppError> {
             )?;
         }
         Command::Preset { name: Some(name) } => cmd_run_preset(&ctrl, &cfg, &name)?,
-        Command::Preset { name: None } | Command::Config { .. } => unreachable!(),
+        Command::Preset { name: None } | Command::Mqtt { .. } | Command::Config { .. } => {
+            unreachable!()
+        }
         Command::ProbeZones { delay_ms } => cmd_probe_zones(&ctrl, delay_ms)?,
     }
 
     Ok(())
+}
+
+/// Bridges the static `SetConsoleCtrlHandler` flag into an `Arc<AtomicBool>` for background workers.
+fn install_stop_flag() -> Arc<AtomicBool> {
+    STOP_REQUESTED.store(false, Ordering::SeqCst);
+    unsafe {
+        SetConsoleCtrlHandler(Some(ctrl_handler), 1);
+    }
+    let stop = Arc::new(AtomicBool::new(false));
+    let forward = Arc::clone(&stop);
+    thread::spawn(move || {
+        while !STOP_REQUESTED.load(Ordering::SeqCst) {
+            thread::sleep(Duration::from_millis(50));
+        }
+        forward.store(true, Ordering::SeqCst);
+    });
+    stop
 }
 
 fn cmd_config(explicit: Option<&std::path::Path>, action: ConfigAction) -> Result<(), AppError> {
@@ -355,12 +421,17 @@ fn cmd_config(explicit: Option<&std::path::Path>, action: ConfigAction) -> Resul
             let path = Config::resolve_path(explicit)?;
             let cfg = Config::load_from_file(&path)?;
             println!(
-                "Config valid: {} (zone={:?}, leds={}, fps={}, {} preset(s))",
+                "Config valid: {} (zone={:?}, leds={}, fps={}, {} preset(s), mqtt={})",
                 path.display(),
                 cfg.defaults.zone,
                 cfg.defaults.leds,
                 cfg.animate.fps,
                 cfg.presets.len(),
+                if cfg.mqtt.is_some() {
+                    "configured"
+                } else {
+                    "not configured"
+                },
             );
         }
     }
@@ -369,7 +440,9 @@ fn cmd_config(explicit: Option<&std::path::Path>, action: ConfigAction) -> Resul
 
 fn cmd_list_presets(cfg: &Config) {
     if cfg.presets.is_empty() {
-        println!("No presets configured. Run `light-controller config init` to create starter presets.");
+        println!(
+            "No presets configured. Run `light-controller config init` to create starter presets."
+        );
         return;
     }
     println!("Available presets:");
@@ -576,22 +649,6 @@ fn cmd_set(
     Ok(())
 }
 
-fn build_gradient(stops: &[Rgb], count: usize) -> Vec<Rgb> {
-    if stops.len() == 1 || count <= 1 {
-        return vec![stops[0]; count];
-    }
-    let last_seg = (stops.len() - 1) as f32;
-    let denom = (count - 1) as f32;
-    (0..count)
-        .map(|i| {
-            let pos = (i as f32 / denom) * last_seg;
-            let idx = (pos.floor() as usize).min(stops.len() - 2);
-            let frac = pos - idx as f32;
-            stops[idx].lerp(stops[idx + 1], frac)
-        })
-        .collect()
-}
-
 fn cmd_direct(
     ctrl: &MysticLightController,
     zone: ZoneTarget,
@@ -631,16 +688,7 @@ fn cmd_animate(
 
     let n = leds as usize;
     let bright = (brightness as f32 / 100.0).clamp(0.0, 1.0);
-    let palette: Vec<Rgb> = if colors.is_empty() {
-        match effect {
-            Animation::Rainbow => vec![],
-            Animation::Wave => vec![Rgb::CYAN, Rgb::new(140, 0, 255)],
-            Animation::Pulse => vec![Rgb::CYAN],
-            Animation::Chase => vec![Rgb::CYAN, Rgb::new(10, 0, 30)],
-        }
-    } else {
-        colors.to_vec()
-    };
+    let palette = resolve_palette(effect, colors);
 
     ctrl.enable_direct_mode(leds)?;
     println!(
@@ -669,46 +717,8 @@ fn cmd_animate(
         let dt = now.duration_since(last_tick).as_secs_f32().min(0.1);
         last_tick = now;
         phase_t += dt * speed;
-        let t = phase_t;
 
-        match effect {
-            Animation::Rainbow => {
-                for (i, px) in frame.iter_mut().enumerate() {
-                    let hue = (i as f32 / n as f32) * 360.0 - t * 90.0;
-                    *px = Rgb::from_hsv(hue, 1.0, bright);
-                }
-            }
-            Animation::Wave => {
-                let c1 = palette[0];
-                let c2 = *palette.get(1).unwrap_or(&Rgb::BLACK);
-                for (i, px) in frame.iter_mut().enumerate() {
-                    let phase = (i as f32 / n as f32) * std::f32::consts::TAU - t * 3.0;
-                    let mix = 0.5 + 0.5 * phase.sin();
-                    *px = c1.lerp(c2, mix).scale(bright);
-                }
-            }
-            Animation::Pulse => {
-                let wave = 0.1 + 0.9 * (0.5 + 0.5 * (t * 2.2).sin());
-                let idx = ((t * 0.35) as usize) % palette.len();
-                let color = palette[idx].scale(wave * bright);
-                frame.fill(color);
-            }
-            Animation::Chase => {
-                let head = (t * 25.0).rem_euclid(n as f32);
-                let fg = palette[0];
-                let bg = *palette.get(1).unwrap_or(&Rgb::BLACK);
-                let tail_len = (n as f32 * 0.22).max(4.0);
-                for (i, px) in frame.iter_mut().enumerate() {
-                    let dist = (head - i as f32).rem_euclid(n as f32);
-                    let intensity = if dist < tail_len {
-                        (1.0 - dist / tail_len).powi(2)
-                    } else {
-                        0.0
-                    };
-                    *px = bg.lerp(fg, intensity).scale(bright);
-                }
-            }
-        }
+        render_animation_frame(effect, &palette, phase_t, bright, &mut frame);
 
         match ctrl.send_direct_target(zone, &frame) {
             Ok(()) => {

@@ -1,13 +1,15 @@
 [package]
 name = "light-controller"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2024"
-description = "Direct USB HID RGB controller CLI for MSI Mystic Light 761-byte motherboards (0DB0:0076)"
+description = "Direct USB HID RGB controller CLI & Home Assistant MQTT daemon for MSI Mystic Light 761-byte motherboards (0DB0:0076)"
 
 [dependencies]
 clap = { version = "4", features = ["derive", "env"] }
 directories = "6"
+rumqttc = "0.25.1"
 serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 thiserror = "2"
 toml = "0.8"
 

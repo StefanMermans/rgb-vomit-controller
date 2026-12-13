@@ -63,6 +63,32 @@ type = "animate"
 effect = "rainbow"
 fps = 60
 speed = 1.0
+
+[mqtt]
+device_id = "pc-lights"
+name = "Light Base PC"
+broker_host = "192.168.1.10"
+broker_port = 1883
+password = "" # or set LIGHT_CONTROLLER_MQTT_PASSWORD
+```
+
+## Home Assistant (MQTT)
+
+`light-controller mqtt` registers a single Home Assistant **MQTT JSON Light** entity (On/Off, smooth 256-step brightness slider, RGB color wheel, and an effect dropdown backed by `[presets.*]`) using **Device-Based MQTT Discovery**:
+
+- Discovery topic: `homeassistant/device/<device_id>/config` (retained)
+- Availability topic: `home/<device_id>/availability` (`online` / LWT `offline`)
+- Command topic: `home/<device_id>/light/set`
+- State topic: `home/<device_id>/light/state` (retained)
+
+On startup, `light-controller mqtt` automatically restores the last applied state from `%LOCALAPPDATA%\light-controller\data\state.json`, so rebooting the PC immediately resumes your color, brightness, or running animation.
+
+```powershell
+# Preview the exact discovery JSON & topic without connecting
+light-controller mqtt --print-discovery
+
+# Start the Home Assistant MQTT bridge
+light-controller mqtt
 ```
 
 ## Usage

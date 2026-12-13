@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::env;
 use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -10,6 +11,12 @@ use thiserror::Error;
 
 use crate::color::Rgb;
 use crate::msi::{MAX_LEDS_PER_HEADER, MSI_PID, MSI_VID, Mode, ZoneTarget};
+
+const DEFAULT_MQTT_PORT: u16 = 1883;
+const DEFAULT_MQTT_NAME: &str = "Light Base PC";
+const DEFAULT_DISCOVERY_PREFIX: &str = "homeassistant";
+const TOPIC_RESERVED_CHARS: [char; 3] = ['/', '+', '#'];
+pub const MQTT_PASSWORD_ENV: &str = "LIGHT_CONTROLLER_MQTT_PASSWORD";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
@@ -54,7 +61,110 @@ pub struct Config {
     pub device: DeviceConfig,
     pub defaults: DefaultsConfig,
     pub animate: AnimateConfig,
+    pub mqtt: Option<MqttConfig>,
     pub presets: BTreeMap<String, Preset>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MqttConfig {
+    /// Used as MQTT client ID, broker username, and topic namespace (`home/<device_id>/#`).
+    pub device_id: String,
+
+    /// Friendly device name displayed in Home Assistant.
+    #[serde(default = "default_mqtt_name")]
+    pub name: String,
+
+    /// Mosquitto / MQTT broker hostname or IP.
+    pub broker_host: String,
+
+    /// MQTT broker TCP port (default: 1883).
+    #[serde(default = "default_mqtt_port")]
+    pub broker_port: u16,
+
+    /// Broker password (can be left empty if `LIGHT_CONTROLLER_MQTT_PASSWORD` env var is set).
+    #[serde(default)]
+    pub password: String,
+
+    /// Home Assistant MQTT discovery prefix (default: "homeassistant").
+    #[serde(default = "default_discovery_prefix")]
+    pub discovery_prefix: String,
+}
+
+impl MqttConfig {
+    pub fn discovery_topic(&self) -> String {
+        format!("{}/device/{}/config", self.discovery_prefix, self.device_id)
+    }
+
+    pub fn availability_topic(&self) -> String {
+        format!("home/{}/availability", self.device_id)
+    }
+
+    pub fn command_topic(&self) -> String {
+        format!("home/{}/light/set", self.device_id)
+    }
+
+    pub fn state_topic(&self) -> String {
+        format!("home/{}/light/state", self.device_id)
+    }
+
+    /// Returns `LIGHT_CONTROLLER_MQTT_PASSWORD` if set and non-empty, otherwise `self.password`.
+    pub fn resolved_password(&self) -> String {
+        if let Ok(env_pw) = env::var(MQTT_PASSWORD_ENV)
+            && !env_pw.trim().is_empty()
+        {
+            return env_pw;
+        }
+        self.password.clone()
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        if self.device_id.trim().is_empty() {
+            return Err("mqtt.device_id must not be empty".to_string());
+        }
+        if self.device_id.contains(TOPIC_RESERVED_CHARS) {
+            return Err(format!(
+                "mqtt.device_id must not contain any of {TOPIC_RESERVED_CHARS:?}"
+            ));
+        }
+        if self.name.trim().is_empty() {
+            return Err("mqtt.name must not be empty".to_string());
+        }
+        if self.broker_host.trim().is_empty() {
+            return Err("mqtt.broker_host must not be empty".to_string());
+        }
+        if self.discovery_prefix.trim().is_empty()
+            || self.discovery_prefix.contains(TOPIC_RESERVED_CHARS)
+        {
+            return Err(format!(
+                "mqtt.discovery_prefix must be non-empty and not contain {TOPIC_RESERVED_CHARS:?}"
+            ));
+        }
+        Ok(())
+    }
+
+    /// Additional runtime check when connecting to the broker (requires a password).
+    pub fn validate_for_connect(&self) -> Result<(), String> {
+        self.validate()?;
+        if self.resolved_password().trim().is_empty() {
+            return Err(format!(
+                "mqtt.password is empty (set it in config.toml or via {MQTT_PASSWORD_ENV})"
+            ));
+        }
+        Ok(())
+    }
+}
+
+fn default_mqtt_port() -> u16 {
+    DEFAULT_MQTT_PORT
+}
+
+fn default_mqtt_name() -> String {
+    DEFAULT_MQTT_NAME.to_string()
+}
+
+fn default_discovery_prefix() -> String {
+    DEFAULT_DISCOVERY_PREFIX.to_string()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -170,6 +280,13 @@ impl Config {
         Ok(dirs.config_dir().join("config.toml"))
     }
 
+    /// Platform-standard local state file for resuming the last light state across reboots:
+    /// Windows: `%LOCALAPPDATA%\light-controller\data\state.json`
+    pub fn default_state_path() -> Result<PathBuf, ConfigError> {
+        let dirs = ProjectDirs::from("", "", "light-controller").ok_or(ConfigError::NoConfigDir)?;
+        Ok(dirs.data_local_dir().join("state.json"))
+    }
+
     /// Resolve effective config path (explicit override or platform default).
     pub fn resolve_path(explicit: Option<&Path>) -> Result<PathBuf, ConfigError> {
         match explicit {
@@ -222,6 +339,10 @@ impl Config {
         validate_hw_speed(self.defaults.speed, "defaults.speed").map_err(&err)?;
         validate_fps(self.animate.fps, "animate.fps").map_err(&err)?;
         validate_anim_speed(self.animate.speed, "animate.speed").map_err(&err)?;
+
+        if let Some(mqtt) = &self.mqtt {
+            mqtt.validate().map_err(&err)?;
+        }
 
         for (name, preset) in &self.presets {
             match preset {
@@ -339,6 +460,14 @@ type = "animate"
 effect = "rainbow"
 fps = {fps}
 speed = 1.0
+
+# Uncomment to connect to Home Assistant via MQTT (`light-controller mqtt`):
+# [mqtt]
+# device_id = "pc-lights"        # also used as MQTT username & client ID
+# name = "Light Base PC"         # friendly device name in Home Assistant
+# broker_host = "192.168.1.10"
+# broker_port = 1883
+# password = ""                  # or set LIGHT_CONTROLLER_MQTT_PASSWORD env var
 "##,
             vid = MSI_VID,
             pid = MSI_PID,
@@ -489,5 +618,40 @@ zone = "jargb1"
         assert_eq!(cfg.defaults.leds, 77);
         assert_eq!(cfg.defaults.brightness, 100);
         assert_eq!(cfg.animate.fps, 20);
+    }
+
+    #[test]
+    fn mqtt_config_parses_topics_and_validates() {
+        let raw = r#"
+[mqtt]
+device_id = "pc-lights"
+broker_host = "192.168.1.50"
+password = "secret"
+"#;
+        let cfg: Config = toml::from_str(raw).unwrap();
+        cfg.validate(Path::new("mqtt.toml")).unwrap();
+
+        let mqtt = cfg.mqtt.expect("mqtt section present");
+        assert_eq!(mqtt.broker_port, 1883);
+        assert_eq!(mqtt.name, "Light Base PC");
+        assert_eq!(mqtt.discovery_topic(), "homeassistant/device/pc-lights/config");
+        assert_eq!(mqtt.availability_topic(), "home/pc-lights/availability");
+        assert_eq!(mqtt.command_topic(), "home/pc-lights/light/set");
+        assert_eq!(mqtt.state_topic(), "home/pc-lights/light/state");
+        assert!(mqtt.validate_for_connect().is_ok());
+    }
+
+    #[test]
+    fn mqtt_rejects_reserved_topic_chars() {
+        for bad_id in ["pc/lights", "pc+lights", "pc#lights", "   "] {
+            let raw = format!(
+                "[mqtt]\ndevice_id = \"{bad_id}\"\nbroker_host = \"broker.local\"\npassword = \"pw\"\n"
+            );
+            let cfg: Config = toml::from_str(&raw).unwrap();
+            assert!(
+                cfg.validate(Path::new("bad.toml")).is_err(),
+                "expected {bad_id:?} to fail validation"
+            );
+        }
     }
 }
